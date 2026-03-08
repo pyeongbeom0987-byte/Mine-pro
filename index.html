@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Minecraft Multi-Touch Survival</title>
+    <style>
+        body { margin: 0; overflow: hidden; touch-action: none; background: #000; font-family: sans-serif; user-select: none; }
+        #crosshair { position: absolute; top: 50%; left: 50%; width: 12px; height: 12px; border: 2px solid white; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; z-index: 10; }
+        
+        /* UI 레이아웃 */
+        #hp-bar { position: absolute; top: 20px; left: 20px; display: flex; gap: 4px; z-index: 100; }
+        .hp-circle { width: 14px; height: 14px; border-radius: 50%; background: #ff4d4d; border: 2px solid #fff; }
+        .hp-empty { background: #333; }
+
+        #inventory { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); display: flex; gap: 5px; background: rgba(0,0,0,0.6); padding: 8px; border-radius: 10px; z-index: 100; }
+        .slot { width: 45px; height: 45px; border: 2px solid #777; color: white; display: flex; flex-direction: column; align-items: center; justify-content: center; font-size: 10px; position: relative; background: rgba(255,255,255,0.1); }
+        .slot.active { border-color: #ffff00; background: rgba(255,255,255,0.3); }
+        .count { position: absolute; bottom: 1px; right: 2px; font-size: 11px; color: #0f0; }
+
+        /* 조작계 (왼쪽: 조이스틱, 오른쪽: 액션 버튼) */
+        #joystick-area { position: absolute; bottom: 30px; left: 30px; width: 150px; height: 150px; z-index: 100; }
+        #joystick-base { width: 100px; height: 100px; background: rgba(255,255,255,0.2); border-radius: 50%; position: absolute; top: 25px; left: 25px; }
+        #joystick-stick { width: 40px; height: 40px; background: white; border-radius: 50%; position: absolute; top: 55px; left: 55px; opacity: 0.7; }
+
+        .action-btns { position: absolute; bottom: 40px; right: 30px; display: flex; gap: 10px; z-index: 100; }
+        .btn { width: 65px; height: 65px; background: rgba(0,0,0,0.5); border: 2px solid #fff; color: white; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: bold; font-size: 14px; -webkit-tap-highlight-color: transparent; }
+    </style>
+</head>
+<body>
+    <div id="crosshair"></div>
+    <div id="hp-bar"></div>
+    <div id="inventory">
+        <div class="slot active" data-type="grass">잔디<span class="count">64</span></div>
+        <div class="slot" data-type="stone">돌<span class="count">0</span></div>
+        <div class="slot" data-type="wood">나무<span class="count">0</span></div>
+        <div class="slot" data-type="diamond">다이아<span class="count">0</span></div>
+    </div>
+
+    <div id="joystick-area">
+        <div id="joystick-base"></div>
+        <div id="joystick-stick"></div>
+    </div>
+    <div class="action-btns">
+        <div id="break-btn" class="btn">캐기</div>
+        <div id="build-btn" class="btn">설치</div>
+        <div id="jump-btn" class="btn">점프</div>
+    </div>
+
+    <script type="importmap">
+        { "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+
+        // --- 1. 환경 설정 ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        const blocks = [];
+        const inv = { grass: 64, stone: 0, wood: 0, diamond: 0 };
+        let selectedType = 'grass';
+        let hp = 20;
+
+        // 재질 (이전 요청 사항 반영)
+        const mats = {
+            grass: new THREE.MeshLambertMaterial({ color: 0x55aa55 }),
+            stone: new THREE.MeshLambertMaterial({ color: 0x777777 }),
+            wood: new THREE.MeshLambertMaterial({ color: 0x654321 }),
+            diamond: new THREE.MeshLambertMaterial({ color: 0x00ffff }),
+            bedrock: new THREE.MeshLambertMaterial({ color: 0x222222 })
+        };
+        const geo = new THREE.BoxGeometry(1, 1, 1);
+
+        function addBlock(x, y, z, type) {
+            const b = new THREE.Mesh(geo, mats[type]);
+            b.position.set(x, y, z);
+            b.userData.type = type;
+            scene.add(b);
+            if(type !== 'bedrock') blocks.push(b);
+        }
+
+        // 지형 생성 (산 + 흙 + 돌 + 베드락)
+        for(let x=-8; x<8; x++) {
+            for(let z=-8; z<8; z++) {
+                const h = Math.floor(Math.sin(x*0.4) * 2) + 1;
+                addBlock(x, h, z, 'grass');
+                for(let y=1; y<5; y++) addBlock(x, h-y, z, 'stone');
+                addBlock(x, h-6, z, 'bedrock');
+            }
+        }
+
+        // --- 2. 멀티 터치 컨트롤 로직 ---
+        let moveF = 0, moveR = 0, vY = 0, canJ = false;
+        let lon = 0, lat = 0;
+        let joystickTouchId = null;
+        let lookTouchId = null;
+        let lastLookX, lastLookY;
+
+        const stick = document.getElementById('joystick-stick');
+        const joyBase = document.getElementById('joystick-base');
+
+        window.addEventListener('touchstart', (e) => {
+            for(let i=0; i<e.changedTouches.length; i++) {
+                const t = e.changedTouches[i];
+                // 왼쪽 하단: 조이스틱 영역
+                if(t.clientX < window.innerWidth/2 && joystickTouchId === null) {
+                    joystickTouchId = t.identifier;
+                    updateJoystick(t);
+                } 
+                // 나머지 영역: 시점 회전
+                else if(lookTouchId === null && !e.target.classList.contains('btn')) {
+                    lookTouchId = t.identifier;
+                    lastLookX = t.clientX;
+                    lastLookY = t.clientY;
+                }
+            }
+        }, {passive: false});
+
+        window.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            for(let i=0; i<e.changedTouches.length; i++) {
+                const t = e.changedTouches[i];
+                if(t.identifier === joystickTouchId) {
+                    updateJoystick(t);
+                } else if(t.identifier === lookTouchId) {
+                    lon += (lastLookX - t.clientX) * 0.3;
+                    lat += (lastLookY - t.clientY) * 0.3; // 반전 수정됨 (올리면 위로)
+                    lat = Math.max(-85, Math.min(85, lat));
+                    lastLookX = t.clientX;
+                    lastLookY = t.clientY;
+                }
+            }
+        }, {passive: false});
+
+        window.addEventListener('touchend', (e) => {
+            for(let i=0; i<e.changedTouches.length; i++) {
+                const t = e.changedTouches[i];
+                if(t.identifier === joystickTouchId) {
+                    joystickTouchId = null;
+                    moveF = 0; moveR = 0;
+                    stick.style.left = '55px'; stick.style.top = '55px';
+                } else if(t.identifier === lookTouchId) {
+                    lookTouchId = null;
+                }
+            }
+        });
+
+        function updateJoystick(t) {
+            const rect = joyBase.getBoundingClientRect();
+            const centerX = rect.left + rect.width/2;
+            const centerY = rect.top + rect.height/2;
+            const dx = t.clientX - centerX;
+            const dy = t.clientY - centerY;
+            const dist = Math.min(Math.sqrt(dx*dx + dy*dy), 40);
+            const angle = Math.atan2(dy, dx);
+            
+            stick.style.left = (55 + Math.cos(angle)*dist) + 'px';
+            stick.style.top = (55 + Math.sin(angle)*dist) + 'px';
+            
+            moveR = (Math.cos(angle)*dist)/40;
+            moveF = -(Math.sin(angle)*dist)/40;
+        }
+
+        // --- 3. 물리 및 상호작용 ---
+        const raycaster = new THREE.Raycaster();
+        const interact = (mode) => {
+            raycaster.setFromCamera(new THREE.Vector2(0,0), camera);
+            const hits = raycaster.intersectObjects(blocks);
+            if(hits.length > 0) {
+                const obj = hits[0].object;
+                if(mode === 'break') {
+                    if(inv[obj.userData.type] !== undefined) inv[obj.userData.type]++;
+                    scene.remove(obj);
+                    blocks.splice(blocks.indexOf(obj), 1);
+                } else {
+                    if(inv[selectedType] > 0) {
+                        const p = obj.position.clone().add(hits[0].face.normal);
+                        addBlock(p.x, p.y, p.z, selectedType);
+                        inv[selectedType]--;
+                    }
+                }
+                updateUI();
+            }
+        };
+
+        function updateUI() {
+            document.querySelectorAll('.slot').forEach(s => {
+                s.querySelector('.count').innerText = inv[s.dataset.type] || 0;
+            });
+            const hpBar = document.getElementById('hp-bar');
+            hpBar.innerHTML = '';
+            for(let i=0; i<10; i++) hpBar.innerHTML += `<div class="hp-circle ${hp <= i*2 ? 'hp-empty' : ''}"></div>`;
+        }
+
+        // 버튼 이벤트 (멀티터치 호환을 위해 click 대신 touchstart 권장)
+        document.getElementById('break-btn').ontouchstart = (e) => { e.preventDefault(); interact('break'); };
+        document.getElementById('build-btn').ontouchstart = (e) => { e.preventDefault(); interact('build'); };
+        document.getElementById('jump-btn').ontouchstart = (e) => { e.preventDefault(); if(canJ) vY = 0.13; };
+        document.querySelectorAll('.slot').forEach(s => s.onclick = () => {
+            document.querySelectorAll('.slot').forEach(sl => sl.classList.remove('active'));
+            s.classList.add('active');
+            selectedType = s.dataset.type;
+        });
+
+        // --- 4. 메인 루프 ---
+        camera.position.set(0, 5, 5);
+        scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+        const sun = new THREE.DirectionalLight(0xffffff, 0.5);
+        sun.position.set(5, 10, 5);
+        scene.add(sun);
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // 시점 업데이트
+            const phi = THREE.MathUtils.degToRad(90 - lat);
+            const theta = THREE.MathUtils.degToRad(lon);
+            camera.lookAt(new THREE.Vector3().setFromSphericalCoords(1, phi, theta).add(camera.position));
+
+            // 이동 방향 계산
+            const fw = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion); fw.y=0;
+            const rt = new THREE.Vector3(1,0,0).applyQuaternion(camera.quaternion); rt.y=0;
+            camera.position.addScaledVector(fw.normalize(), moveF * 0.12);
+            camera.position.addScaledVector(rt.normalize(), moveR * 0.12);
+
+            // 중력 및 바닥 충돌
+            vY -= 0.007; camera.position.y += vY;
+            if(camera.position.y <= 2.5) { camera.position.y = 2.5; vY = 0; canJ = true; }
+
+            renderer.render(scene, camera);
+        }
+        updateUI();
+        animate();
+    </script>
+</body>
+</html>
